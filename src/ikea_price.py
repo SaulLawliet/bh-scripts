@@ -3,25 +3,30 @@ name: "宜家商品降价监控"
 cron: "0 0 9 * * *"
 """
 
-import json
 import re
 
 import requests
-from bs4 import BeautifulSoup
 
 from common import Session, TaskContext
 
 NAME = "宜家商品降价监控"
 ENV_KEY = "IKEA_PRICE"
-MOCK_CONFIG = '{"products": [{"id": "80613576", "lowest_price": null}]}'
+MOCK_CONFIG = '{"stores": ["网上商城", "沈阳商场"], "products": [{"id": "90608522", "lowest_price": null}]}'
 
-IKEA_PRODUCT_URL_TEMPLATE = "https://www.ikea.cn/cn/zh/p/{product_id}/"
-NUXT_WRAPPER_TYPES = {"ShallowReactive", "Reactive", "Ref", "ShallowRef"}
-NUXT_EMPTY_TYPES = {"EmptyRef", "EmptyShallowRef"}
+API_BASE = "https://srv.app.ikea.cn"
+STORES_API_URL = f"{API_BASE}/store/family/allWithSelected"
+PRODUCTS_API_URL = f"{API_BASE}/content/products/includeShowStop"
+PRODUCT_PAGE_TEMPLATE = "https://www.ikea.cn/cn/zh/p/{product_id}/"
+
+ONLINE_STORE_CODE = "549"
+ONLINE_STORE_NAME = "网上商城"
+BATCH_SIZE = 30
+
 PRICE_TYPE_LABELS = {
     "FAM": "会员特惠",
     "NLP": "更低价格",
     "LTO": "限时特惠",
+    "PMP": "限时促销",
     "REG": "常规价",
 }
 
@@ -31,99 +36,81 @@ def format_price(price: float) -> str:
 
 
 def normalize_product_id(raw_id: object) -> str | None:
-    """规范化宜家货号（支持 80613576 / 806.135.76 / s09504691）。"""
+    """规范化宜家货号为 8 位数字（支持 80613576 / 806.135.76 / s69600170）。"""
     cleaned = re.sub(r"[\s.-]", "", str(raw_id or "")).lower()
-    if re.fullmatch(r"s?\d{8}", cleaned):
+    if cleaned.startswith(("s", "v")):
+        cleaned = cleaned[1:]
+    if re.fullmatch(r"\d{8}", cleaned):
         return cleaned
     return None
 
 
-def decode_nuxt_data(raw_json: str) -> object:
-    """反序列化 Nuxt 3 __NUXT_DATA__ (devalue) 数据结构。"""
-    arr = json.loads(raw_json)
-    if not isinstance(arr, list) or not arr:
-        return {}
-
-    memo: dict[int, object] = {}
-
-    def resolve(idx: object) -> object:
-        if not isinstance(idx, int) or idx < 0 or idx >= len(arr):
-            return idx
-        if idx in memo:
-            return memo[idx]
-
-        val = arr[idx]
-        if isinstance(val, list):
-            if len(val) == 2 and isinstance(val[0], str):
-                tag = val[0]
-                if tag in NUXT_WRAPPER_TYPES:
-                    res = resolve(val[1])
-                    memo[idx] = res
-                    return res
-                if tag in NUXT_EMPTY_TYPES:
-                    memo[idx] = None
-                    return None
-                if tag in {"Date", "URL", "RegExp"}:
-                    memo[idx] = val[1]
-                    return val[1]
-            out: list[object] = []
-            memo[idx] = out
-            out.extend(resolve(x) for x in val)
-            return out
-
-        if isinstance(val, dict):
-            out_dict: dict[str, object] = {}
-            memo[idx] = out_dict
-            for k, v in val.items():
-                out_dict[k] = resolve(v)
-            return out_dict
-
-        return val
-
-    return resolve(0)
-
-
-def extract_product_info(html: str, expected_id: str) -> dict | None:
-    """从宜家中国商品页 HTML 中解析商品名称、现价、原价与促销信息。"""
-    soup = BeautifulSoup(html, "html.parser")
-    nuxt_script = soup.find("script", id="__NUXT_DATA__")
-    if not nuxt_script or not nuxt_script.string:
-        return None
-
+def fetch_all_stores(session: Session) -> list[tuple[str, str]]:
+    """获取宜家中国全部商场 (code, name) 列表。"""
     try:
-        nuxt = decode_nuxt_data(nuxt_script.string)
-    except ValueError:
-        return None
+        resp = session.get(STORES_API_URL)
+        if resp.status_code != 200:
+            print(f"获取商场列表失败, 状态码: {resp.status_code}")
+            return [(ONLINE_STORE_CODE, ONLINE_STORE_NAME)]
+        data = resp.json()
+    except (requests.RequestException, ValueError) as err:
+        print(f"获取商场列表异常: {err}")
+        return [(ONLINE_STORE_CODE, ONLINE_STORE_NAME)]
 
-    if not isinstance(nuxt, dict):
-        return None
+    stores: list[tuple[str, str]] = []
+    for group in data.get("stores", []):
+        for store in group.get("stores", []):
+            code = str(store.get("code") or "").strip()
+            name = str(store.get("name") or "").strip()
+            if code and name:
+                stores.append((code, name))
+    return stores or [(ONLINE_STORE_CODE, ONLINE_STORE_NAME)]
 
-    data_map = nuxt.get("data")
-    if not isinstance(data_map, dict):
-        return None
 
-    fallback_entry = None
-    matched_entry = None
+def resolve_stores(configured: list, all_stores: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """根据配置的商场名称或编码解析目标商场列表（支持简称匹配，自动去重）。"""
+    if not configured:
+        return [(ONLINE_STORE_CODE, ONLINE_STORE_NAME)]
 
-    for val in data_map.values():
-        if not isinstance(val, dict):
+    code_map = {code: name for code, name in all_stores}
+    name_map = {name: code for code, name in all_stores}
+
+    resolved: list[tuple[str, str]] = []
+    seen_codes: set[str] = set()
+
+    for raw in configured:
+        key = str(raw or "").strip()
+        if not key:
             continue
-        pid = val.get("productId")
-        if not pid or ("price" not in val and "priceDisplay" not in val):
-            continue
 
-        if str(pid).lower() == expected_id.lower():
-            matched_entry = val
-            break
-        if fallback_entry is None:
-            fallback_entry = val
+        matched: tuple[str, str] | None = None
+        if key in code_map:
+            matched = (key, code_map[key])
+        elif key in name_map:
+            matched = (name_map[key], key)
+        elif key in {"线上", "网上", "官网"}:
+            matched = (ONLINE_STORE_CODE, code_map.get(ONLINE_STORE_CODE, ONLINE_STORE_NAME))
+        else:
+            candidates = [(c, n) for c, n in all_stores if key in n]
+            if len(candidates) == 1:
+                matched = candidates[0]
+            elif len(candidates) > 1:
+                options = "、".join(f"{n}({c})" for c, n in candidates)
+                print(f"商场名称 {key!r} 匹配到多个门店，请填写更精确的名称或编码: {options}")
+            else:
+                print(f"未找到匹配的宜家商场: {key!r}")
 
-    entry = matched_entry or fallback_entry
-    if not entry:
-        return None
+        if matched and matched[0] not in seen_codes:
+            seen_codes.add(matched[0])
+            resolved.append(matched)
 
-    price_obj = entry.get("price") if isinstance(entry.get("price"), dict) else {}
-    price_display = entry.get("priceDisplay") if isinstance(entry.get("priceDisplay"), dict) else {}
+    return resolved
+
+
+def parse_product_entry(raw: dict) -> dict | None:
+    """从 includeShowStop 接口返回项中提取规范化价格信息。"""
+    price_obj = raw.get("price") if isinstance(raw.get("price"), dict) else {}
+    price_display = raw.get("priceDisplay") if isinstance(raw.get("priceDisplay"), dict) else {}
 
     current_price = price_display.get("currentPrice")
     if current_price is None:
@@ -134,26 +121,61 @@ def extract_product_info(html: str, expected_id: str) -> dict | None:
         return None
 
     regular_price = price_display.get("originalPrice") or price_obj.get("regularPrice") or current_price
-
     name_parts = [
-        str(entry.get("name") or "").strip(),
-        str(entry.get("type") or "").strip(),
-        str(entry.get("designText") or "").strip(),
+        str(raw.get("name") or "").strip(),
+        str(raw.get("productType") or "").strip(),
+        str(raw.get("designText") or "").strip(),
     ]
-    full_name = " ".join(part for part in name_parts if part) or str(entry.get("productId"))
-
+    full_name = " ".join(part for part in name_parts if part) or str(raw.get("id") or "")
     price_type = str(price_obj.get("type") or "").upper()
-    promo_desc = str(price_display.get("promotionDescription") or "").strip()
 
     return {
-        "product_id": str(entry.get("productId") or expected_id),
+        "id": str(raw.get("id") or ""),
+        "item_type": str(raw.get("itemType") or "ART").upper(),
         "name": full_name,
         "current_price": float(current_price),
         "regular_price": float(regular_price),
         "price_type": price_type,
         "price_type_label": PRICE_TYPE_LABELS.get(price_type, ""),
-        "promo_desc": promo_desc,
+        "promo_desc": str(price_display.get("promotionDescription") or "").strip(),
+        "is_show_stop": bool(raw.get("isShowStop")),
     }
+
+
+def fetch_store_products(session: Session, product_ids: list[str], store_code: str) -> dict[str, dict]:
+    """按商场编码批量拉取商品价格。"""
+    result: dict[str, dict] = {}
+    for start in range(0, len(product_ids), BATCH_SIZE):
+        batch = product_ids[start : start + BATCH_SIZE]
+        try:
+            resp = session.get(
+                PRODUCTS_API_URL,
+                params={"ids": ",".join(batch), "storeNo": store_code},
+            )
+            if resp.status_code != 200:
+                print(f"查询商场 {store_code} 商品失败, 状态码: {resp.status_code}")
+                continue
+            items = resp.json()
+        except (requests.RequestException, ValueError) as err:
+            print(f"查询商场 {store_code} 商品异常: {err}")
+            continue
+
+        if not isinstance(items, list):
+            continue
+
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            parsed = parse_product_entry(raw)
+            if parsed and parsed["id"]:
+                result[parsed["id"]] = parsed
+
+    return result
+
+
+def build_product_url(product_id: str, item_type: str) -> str:
+    prefix = "s" if item_type == "SPR" else ""
+    return PRODUCT_PAGE_TEMPLATE.format(product_id=f"{prefix}{product_id}")
 
 
 def main():
@@ -164,46 +186,71 @@ def main():
         print(f"{ENV_KEY} 中未配置 products 列表, 跳过")
         return
 
+    valid_items: list[tuple[dict, str]] = []
+    unique_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for item in products:
+        if not isinstance(item, dict):
+            continue
+        pid = normalize_product_id(item.get("id"))
+        if not pid:
+            print(f"跳过无效货号配置: {item}")
+            continue
+        valid_items.append((item, pid))
+        if pid not in seen_ids:
+            seen_ids.add(pid)
+            unique_ids.append(pid)
+
+    if not unique_ids:
+        print("没有有效的宜家商品货号, 跳过")
+        return
+
     session = Session(randomUA=False)
     session.headers.update(
         {
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Origin": "https://www.ikea.cn",
+            "Referer": "https://www.ikea.cn/",
+            "X-Client-Platform": "WEB",
+            "X-Client-Lang": "zh",
         }
     )
+
+    configured_stores = ctx.data.get("stores")
+    if not isinstance(configured_stores, list):
+        configured_stores = [configured_stores] if configured_stores else []
+
+    all_stores = fetch_all_stores(session)
+    target_stores = resolve_stores(configured_stores, all_stores)
+    if not target_stores:
+        print("未匹配到任何有效商场, 跳过")
+        return
+
+    print("监控商场: " + ", ".join(f"{name}({code})" for code, name in target_stores))
+
+    store_products: dict[str, dict[str, dict]] = {}
+    for code, _ in target_stores:
+        store_products[code] = fetch_store_products(session, unique_ids, code)
 
     alerts: list[str] = []
     state_changed = False
 
-    for item in products:
-        if not isinstance(item, dict):
+    for item, pid in valid_items:
+        entries: list[tuple[str, str, dict]] = []
+        for code, store_name in target_stores:
+            info = store_products.get(code, {}).get(pid)
+            if info:
+                entries.append((code, store_name, info))
+
+        if not entries:
+            print(f"未查询到商品价格信息: {pid}")
             continue
 
-        product_id = normalize_product_id(item.get("id"))
-        if not product_id:
-            print(f"跳过无效货号配置: {item}")
-            continue
+        min_price = min(info["current_price"] for _, _, info in entries)
+        best_entries = [(c, sn, info) for c, sn, info in entries if info["current_price"] == min_price]
+        rep_info = best_entries[0][2]
+        name = rep_info["name"]
+        regular_price = max(info["regular_price"] for _, _, info in entries)
 
-        url = IKEA_PRODUCT_URL_TEMPLATE.format(product_id=product_id)
-
-        try:
-            resp = session.get(url)
-        except requests.RequestException as err:
-            print(f"请求商品 {product_id} 异常: {err}")
-            continue
-
-        if resp.status_code != 200:
-            print(f"请求商品 {product_id} 失败, 状态码: {resp.status_code}")
-            continue
-
-        info = extract_product_info(resp.text, expected_id=product_id)
-        if not info:
-            print(f"未能解析商品价格信息: {product_id}")
-            continue
-
-        name = info["name"]
-        current_price = info["current_price"]
-        regular_price = info["regular_price"]
         lowest_raw = item.get("lowest_price")
         lowest_price = float(lowest_raw) if lowest_raw is not None and lowest_raw != "" else None
 
@@ -211,44 +258,57 @@ def main():
             item["name"] = name
             state_changed = True
 
+        store_summary = " / ".join(f"{sn} {format_price(info['current_price'])}" for _, sn, info in entries)
         should_alert = False
         reason = ""
 
         if lowest_price is None:
-            # 首次监测：若当前处于促销降价直接提醒，否则静默记录最低价
-            if current_price < regular_price:
-                diff = regular_price - current_price
+            if min_price < regular_price:
+                diff = regular_price - min_price
                 should_alert = True
                 reason = f"当前促销中，比原价 {format_price(regular_price)} 直降 {format_price(diff)}"
             else:
-                print(f"[初始化] {name} ({product_id}): 当前价格 {format_price(current_price)}，已记录最低价")
-            item["lowest_price"] = current_price
+                print(f"[初始化] {name} ({pid}): {store_summary}，已记录最低价 {format_price(min_price)}")
+            item["lowest_price"] = min_price
             state_changed = True
-        elif current_price < lowest_price:
-            diff = lowest_price - current_price
+        elif min_price < lowest_price:
+            diff = lowest_price - min_price
             should_alert = True
-            reason = f"创新低！由历史最低 {format_price(lowest_price)} 降至 {format_price(current_price)} (降 {format_price(diff)})"
-            item["lowest_price"] = current_price
+            reason = f"创新低！由历史最低 {format_price(lowest_price)} 降至 {format_price(min_price)} (降 {format_price(diff)})"
+            item["lowest_price"] = min_price
             state_changed = True
         else:
-            print(
-                f"[未破最低价] {name} ({product_id}): 当前 {format_price(current_price)}, "
-                f"历史最低 {format_price(lowest_price)}"
-            )
+            print(f"[未破最低价] {name} ({pid}): {store_summary} (历史最低 {format_price(lowest_price)})")
 
         if should_alert:
-            print(f"[降价提醒] {name} ({product_id}): {reason}")
-            lines = [f"{name} ({product_id})"]
-            price_line = f"现价: {format_price(current_price)}"
-            if regular_price > current_price:
+            best_stores_text = "、".join(sn for _, sn, _ in best_entries)
+            promo_label = next(
+                (
+                    info["price_type_label"]
+                    for _, _, info in best_entries
+                    if info["price_type"] != "REG" and info["price_type_label"]
+                ),
+                "",
+            )
+            promo_desc = next((info["promo_desc"] for _, _, info in best_entries if info["promo_desc"]), "")
+
+            tag_parts = [best_stores_text]
+            if promo_label:
+                tag_parts.append(promo_label)
+
+            print(f"[降价提醒] {name} ({pid}): {reason} | {store_summary}")
+            lines = [f"{name} ({pid})"]
+            price_line = f"最低现价: {format_price(min_price)}"
+            if regular_price > min_price:
                 price_line += f" (原价: {format_price(regular_price)})"
-            if info["price_type_label"] and info["price_type"] != "REG":
-                price_line += f" [{info['price_type_label']}]"
+            price_line += f" [{' · '.join(tag_parts)}]"
             lines.append(price_line)
             lines.append(f"变动: {reason}")
-            if info["promo_desc"]:
-                lines.append(info["promo_desc"])
-            lines.append(url)
+            if len(entries) > 1:
+                lines.append(f"各渠道价: {store_summary}")
+            if promo_desc:
+                lines.append(promo_desc)
+            lines.append(build_product_url(pid, rep_info["item_type"]))
             alerts.append("\n".join(lines))
 
     if alerts:
