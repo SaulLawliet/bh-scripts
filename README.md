@@ -24,3 +24,4 @@
 - [IMDb Top](src/imdb_top.py)：监控 IMDb Top 250 最新上映未读电影变动
 - [92号汽油价格](src/gas_price.py)：监控中国石化各省份 92号/E92号汽油价格及变动提醒
 - [白虎面板版本](src/baihu_version.py)：监控白虎面板 GitHub Release 大/次版本（前两位）更新提醒
+- [宜家商品降价监控](src/ikea_price.py)：监控宜家中国多个商品价格及会员/促销降价提醒
