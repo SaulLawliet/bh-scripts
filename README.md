@@ -20,8 +20,8 @@
 - [雪球基金](src/danjuan_funds.py)：每日净值更新、持有收益与收益率计算提醒
 - [Trakt](src/trakt.py)：剧集/新番进度更新提醒
 - [轻小说文库](src/wenku8.py)：轻小说最新章节更新提醒
-- [爱丽丝书屋](src/alicesw.py)：小说最新章节更新提醒
 - [IMDb Top](src/imdb_top.py)：监控 IMDb Top 250 最新上映未读电影变动
 - [92号汽油价格](src/gas_price.py)：监控中国石化各省份 92号/E92号汽油价格及变动提醒
 - [白虎面板版本](src/baihu_version.py)：监控白虎面板 GitHub Release 大/次版本（前两位）更新提醒
 - [宜家商品降价监控](src/ikea_price.py)：监控宜家中国网上商城及指定线下商场商品历史最低价提醒
+- [网页监控](src/web_monitor.py)：通用网页内容变化监控，支持按页面独立配置 CSS 选择器、索引、属性与代理
